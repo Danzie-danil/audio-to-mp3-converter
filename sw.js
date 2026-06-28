@@ -3,7 +3,7 @@
 // Bump CACHE_VERSION whenever index.html or any cached asset changes,
 // so returning users automatically pick up the new version.
 
-const CACHE_VERSION = 'audio-to-mp3-v1';
+const CACHE_VERSION = 'audio-to-mp3-v2';
 const CACHE_NAME = CACHE_VERSION;
 
 const APP_SHELL = [

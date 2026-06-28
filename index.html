@@ -389,18 +389,21 @@
     .row{ grid-template-columns:1fr; }
     .row-actions{ justify-content:flex-end; }
     .controls{ flex-direction:column; align-items:stretch; }
-    .queue-actions{ justify-content:flex-end; }
+    .queue-actions{ justify-content:flex-end; flex-wrap:wrap; }
     .bitrate-group{ justify-content:space-between; }
     select#bitrate{ flex:1; }
     .deck{ padding:32px 18px; }
     .deck h2{ font-size:16px; }
   }
 
+  @media (max-width:480px){
+    .queue-actions{ flex-direction:column; align-items:stretch; }
+    .queue-actions .btn{ width:100%; }
+  }
+
   @media (max-width:360px){
     .brand-text{ font-size:16px; }
     .brand-sub{ font-size:10px; }
-    .queue-actions{ flex-direction:column; align-items:stretch; }
-    .queue-actions .btn{ width:100%; }
   }
 
   @media (prefers-reduced-motion:reduce){
@@ -446,6 +449,7 @@
     </div>
     <div class="queue-actions">
       <button class="btn" id="clearDoneBtn" disabled>Clear finished</button>
+      <button class="btn" id="downloadAllBtn" disabled>Download all</button>
       <button class="btn primary" id="convertAllBtn" disabled>Convert all</button>
     </div>
   </div>
@@ -16023,6 +16027,7 @@ lamejs();
   const emptyState = document.getElementById('emptyState');
   const convertAllBtn = document.getElementById('convertAllBtn');
   const clearDoneBtn = document.getElementById('clearDoneBtn');
+  const downloadAllBtn = document.getElementById('downloadAllBtn');
   const bitrateSelect = document.getElementById('bitrate');
 
   let items = []; // {id, file, status, audioBuffer, mp3Blob, error, canvas, ctx}
@@ -16057,8 +16062,11 @@ lamejs();
     emptyState.style.display = items.length === 0 ? 'block' : 'none';
     const hasDone = items.some(it => it.status === 'done' || it.status === 'error');
     const hasPending = items.some(it => it.status === 'pending');
+    const doneCount = items.filter(it => it.status === 'done' && it.mp3Blob).length;
     clearDoneBtn.disabled = !hasDone;
     convertAllBtn.disabled = !hasPending;
+    downloadAllBtn.disabled = doneCount < 2;
+    downloadAllBtn.textContent = doneCount >= 2 ? `Download all (${doneCount})` : 'Download all';
 
     // Remove rows for items no longer present
     [...queueEl.querySelectorAll('.row')].forEach(rowEl => {
@@ -16161,6 +16169,154 @@ lamejs();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
+
+  // ---------- Minimal ZIP builder (store-only, no compression) ----------
+  // MP3 data is already compressed, so re-compressing it would waste time for
+  // no benefit — "store" mode is both the simplest and the technically
+  // correct choice here. This is a small, dependency-free implementation so
+  // the app doesn't need a CDN-hosted zip library to stay fully offline.
+
+  const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for(let n = 0; n < 256; n++){
+      let c = n;
+      for(let k = 0; k < 8; k++){
+        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      table[n] = c;
+    }
+    return table;
+  })();
+
+  function crc32(bytes){
+    let crc = 0xFFFFFFFF;
+    for(let i = 0; i < bytes.length; i++){
+      crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function dosDateTime(date){
+    const dosTime = ((date.getHours() & 0x1F) << 11) | ((date.getMinutes() & 0x3F) << 5) | ((date.getSeconds() >> 1) & 0x1F);
+    const dosDate = (((date.getFullYear() - 1980) & 0x7F) << 9) | (((date.getMonth() + 1) & 0xF) << 5) | (date.getDate() & 0x1F);
+    return { dosTime, dosDate };
+  }
+
+  // Resolve duplicate filenames within a single zip (e.g. two source files
+  // that both end up named "track.mp3" after extension swapping).
+  function uniqueNames(names){
+    const seen = new Map();
+    return names.map(name => {
+      const count = seen.get(name) || 0;
+      seen.set(name, count + 1);
+      if(count === 0) return name;
+      const dot = name.lastIndexOf('.');
+      return dot > 0 ? `${name.slice(0,dot)} (${count})${name.slice(dot)}` : `${name} (${count})`;
+    });
+  }
+
+  async function buildZip(files){
+    // files: [{ name: string, blob: Blob }]
+    const { dosTime, dosDate } = dosDateTime(new Date());
+    const encoder = new TextEncoder();
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+
+    const names = uniqueNames(files.map(f => f.name));
+
+    for(let i = 0; i < files.length; i++){
+      const nameBytes = encoder.encode(names[i]);
+      const data = new Uint8Array(await files[i].blob.arrayBuffer());
+      const crc = crc32(data);
+      const size = data.length;
+
+      const localHeader = new DataView(new ArrayBuffer(30));
+      localHeader.setUint32(0, 0x04034b50, true);   // local file header signature
+      localHeader.setUint16(4, 20, true);             // version needed
+      localHeader.setUint16(6, 0, true);               // flags
+      localHeader.setUint16(8, 0, true);               // compression: 0 = store
+      localHeader.setUint16(10, dosTime, true);
+      localHeader.setUint16(12, dosDate, true);
+      localHeader.setUint32(14, crc, true);
+      localHeader.setUint32(18, size, true);           // compressed size
+      localHeader.setUint32(22, size, true);           // uncompressed size
+      localHeader.setUint16(26, nameBytes.length, true);
+      localHeader.setUint16(28, 0, true);               // extra field length
+
+      localParts.push(new Uint8Array(localHeader.buffer), nameBytes, data);
+
+      const centralHeader = new DataView(new ArrayBuffer(46));
+      centralHeader.setUint32(0, 0x02014b50, true);  // central directory signature
+      centralHeader.setUint16(4, 20, true);
+      centralHeader.setUint16(6, 20, true);
+      centralHeader.setUint16(8, 0, true);
+      centralHeader.setUint16(10, 0, true);
+      centralHeader.setUint16(12, dosTime, true);
+      centralHeader.setUint16(14, dosDate, true);
+      centralHeader.setUint32(16, crc, true);
+      centralHeader.setUint32(20, size, true);
+      centralHeader.setUint32(24, size, true);
+      centralHeader.setUint16(28, nameBytes.length, true);
+      centralHeader.setUint16(30, 0, true);
+      centralHeader.setUint16(32, 0, true);
+      centralHeader.setUint16(34, 0, true);
+      centralHeader.setUint16(36, 0, true);
+      centralHeader.setUint32(38, 0, true);
+      centralHeader.setUint32(42, offset, true);       // offset of local header
+
+      centralParts.push(new Uint8Array(centralHeader.buffer), nameBytes);
+
+      offset += 30 + nameBytes.length + size;
+    }
+
+    const centralStart = offset;
+    let centralSize = 0;
+    centralParts.forEach(p => centralSize += p.length);
+
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);  // end of central directory signature
+    end.setUint16(4, 0, true);
+    end.setUint16(6, 0, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, centralSize, true);
+    end.setUint32(16, centralStart, true);
+    end.setUint16(20, 0, true);
+
+    const blobParts = [...localParts, ...centralParts, new Uint8Array(end.buffer)];
+    return new Blob(blobParts, { type: 'application/zip' });
+  }
+
+  let zipping = false;
+  async function downloadAll(){
+    if(zipping) return;
+    const completed = items.filter(it => it.status === 'done' && it.mp3Blob);
+    if(completed.length < 2) return;
+
+    zipping = true;
+    downloadAllBtn.disabled = true;
+    const originalLabel = downloadAllBtn.textContent;
+    downloadAllBtn.textContent = 'Zipping…';
+
+    try{
+      const files = completed.map(it => ({
+        name: baseName(it.file.name) + '.mp3',
+        blob: it.mp3Blob
+      }));
+      const zipBlob = await buildZip(files);
+      const stamp = new Date().toISOString().slice(0,10);
+      triggerDownload(zipBlob, `converted-mp3s-${stamp}.zip`);
+    }catch(err){
+      console.error('Failed to build zip:', err);
+    }finally{
+      zipping = false;
+      downloadAllBtn.textContent = originalLabel;
+      render();
+    }
+  }
+
+  downloadAllBtn.addEventListener('click', downloadAll);
 
   // ---------- Peak extraction for waveform ----------
   function computePeaks(audioBuffer, bucketCount){
